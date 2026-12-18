@@ -1,0 +1,268 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#000000">
+<link rel="manifest" href="manifest.webmanifest">
+<title>Vision</title>
+<style>
+  html,body{margin:0;height:100%;background:#000;overflow:hidden;touch-action:none;font-family:"Segoe UI","Noto Sans Devanagari",system-ui,sans-serif;color:#ffb27a}
+  canvas{position:fixed;inset:0;width:100%;height:100%}
+  #title{position:fixed;top:calc(9% + env(safe-area-inset-top));width:100%;text-align:center;font-size:clamp(30px,9vw,80px);font-weight:200;letter-spacing:.5em;padding-left:.5em;box-sizing:border-box;color:#ff8a2a;text-shadow:0 0 24px #ff4b00,0 0 60px #ff4b0088;opacity:0;transition:opacity 1.6s;pointer-events:none}
+  #title.on{opacity:1}
+  #heard{position:fixed;bottom:25%;width:100%;text-align:center;font-size:14px;color:#8a5a3c;min-height:18px;padding:0 20px;box-sizing:border-box;pointer-events:none}
+  #reply{position:fixed;bottom:15%;width:100%;text-align:center;font-size:clamp(16px,4vw,22px);font-weight:300;color:#ffb27a;min-height:28px;padding:0 20px;box-sizing:border-box}
+  #hint{position:fixed;bottom:9%;width:100%;text-align:center;font-size:14px;color:#7a4a2c;animation:b 2.4s ease-in-out infinite;pointer-events:none}
+  @keyframes b{50%{opacity:.3}}
+  #status{position:fixed;top:calc(30px + env(safe-area-inset-top));left:14px;font-size:11px;color:#6b4429;pointer-events:none}
+  #cam{position:fixed;right:12px;bottom:calc(12px + env(safe-area-inset-bottom));width:84px;border-radius:6px;opacity:.25;transform:scaleX(-1);display:none;pointer-events:none}
+  #mode{position:fixed;left:14px;bottom:calc(14px + env(safe-area-inset-bottom));background:none;border:1px solid #ff6a1a88;color:#ff8a2a;padding:9px 16px;font-size:12px;letter-spacing:.2em;border-radius:2px;display:none}
+  #start{position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:18px;background:#000;z-index:5}
+  #start h1{font-weight:200;letter-spacing:.5em;padding-left:.5em;font-size:clamp(28px,8vw,64px);margin:0;color:#ff8a2a;text-shadow:0 0 30px #ff4b00}
+  #start p{margin:0;font-size:14px;color:#8a5a3c;max-width:290px;text-align:center;line-height:1.6}
+  #go{background:none;border:1px solid #ff6a1a;color:#ff8a2a;padding:14px 40px;font-size:17px;border-radius:2px}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="title">VISION</div>
+<div id="heard"></div>
+<div id="reply"></div>
+<div id="hint">CLAP OR TAP TO WAKE</div>
+<div id="status"></div>
+<button id="mode">WORKSPACE</button>
+<video id="cam" playsinline muted></video>
+<div id="start">
+  <h1>VISION</h1>
+  <p>Allow camera and microphone when Chrome asks.<br>Open in Chrome.</p>
+  <button id="go">START</button>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/hands.js"></script>
+<script>
+const $=id=>document.getElementById(id), cv=$('c'), ctx=cv.getContext('2d');
+let W,H; const dpr=Math.min(devicePixelRatio||1,1.6);
+function resize(){W=innerWidth;H=innerHeight;cv.width=W*dpr;cv.height=H*dpr;ctx.setTransform(dpr,0,0,dpr,0,0);}
+addEventListener('resize',resize);resize();
+const mob=W<700, mn=()=>Math.min(W,H);
+
+/* palettes: 4 brightness buckets each */
+const PAL={fire:[[255,110,20],[255,150,30],[255,190,60],[255,235,160]],red:[[200,20,10],[255,50,20],[255,90,40],[255,170,150]],
+ blue:[[20,90,255],[40,150,255],[90,200,255],[200,240,255]],green:[[20,200,80],[60,255,120],[120,255,170],[220,255,230]],
+ white:[[160,160,160],[200,200,200],[235,235,235],[255,255,255]],purple:[[140,40,255],[180,80,255],[210,130,255],[240,210,255]]};
+let pal='fire'; const setColor=n=>pal=n;
+
+/* face particles: jagged ring + swirling core, drawn as short streaks */
+const N=mob?1100:1800, PB=[[],[],[],[]];
+for(let i=0;i<N;i++){
+  const ring=Math.random()<.68, b=ring?Math.floor(Math.random()*3):1+Math.floor(Math.random()*3);
+  PB[b].push({a:Math.random()*6.283, rho:ring?.72+Math.pow(Math.random(),1.4)*.3:Math.random()*.6,
+    rad:Math.random()<.55, len:2+Math.random()*(ring?10:6), j:Math.random()*6.28,
+    sp:(Math.random()-.5)*(ring?.005:.03)});
+}
+
+/* state */
+let awake=false,speaking=false,burst=0,rot=0,mode='face',hand=null,lastHand=0;
+let cx=innerWidth/2,cy=innerHeight/2,R=100,tx=cx,ty=cy,tR=140;
+let ringRot=0,ringVel=0,ringScale=1,wasPinch=false,lastSel=0,front=null,hits=[];
+const V=[...Array(8)].map((_,i)=>[i&1?1:-1,i&2?1:-1,i&4?1:-1]);
+const E=[];for(let i=0;i<8;i++)for(let j=i+1;j<8;j++){const x=i^j;if(x==1||x==2||x==4)E.push([i,j]);}
+
+const tm=()=>new Date().toLocaleTimeString('hi-IN',{hour:'numeric',minute:'2-digit'});
+const tmEn=()=>new Date().toLocaleTimeString('en-US',{hour:'numeric',minute:'2-digit'});
+function openU(u,n){const w=window.open(u,'_blank');say('Opening '+n+'.',n+' खोल रहा हूँ।');if(!w)$('reply').innerHTML=`<a href="${u}" target="_blank" style="color:#ff6a1a">Tap to open ${n}</a>`;}
+const MODS=[
+ {n:'TIME',f:()=>say('It is '+tmEn()+'.','अभी '+tm()+' हुआ है।')},
+ {n:'YOUTUBE',f:()=>openU('https://www.youtube.com','YouTube')},
+ {n:'MAPS',f:()=>openU('https://maps.google.com','Maps')},
+ {n:'MUSIC',f:()=>openU('https://music.youtube.com','Music')},
+ {n:'ASK AI',f:()=>say("Go ahead, I'm listening.",'बोलिए, मैं सुन रहा हूँ।')},
+ {n:'COLOR',f:()=>{const k=Object.keys(PAL);setColor(k[(k.indexOf(pal)+1)%k.length]);}}];
+
+function frame(t){
+  requestAnimationFrame(frame); detectClap();
+  const live=hand&&t-lastHand<700;
+  if(mode==='face'){
+    if(live){tx=hand.x;ty=hand.y;tR=hand.n>1?Math.max(40,Math.min(mn()*.6,hand.d2*.5)):mn()*(.12+hand.o*.34);}
+    else{tx=W/2;ty=H/2;tR=mn()*.28;}
+  }else{
+    tx=W/2;ty=H*.45;tR=mn()*.11;
+    if(live){const dx=hand.x-W/2;ringVel=Math.abs(dx)<W*.08?0:dx/W*.05;
+      const s=hand.n>1?hand.d2/(mn()*.6):.6+hand.o*.7;ringScale+=(s-ringScale)*.1;
+      if(hand.pinch&&!wasPinch&&t-lastSel>1200&&front){lastSel=t;front.m.f();}wasPinch=hand.pinch;}
+    else ringVel*=.95;
+    ringRot+=ringVel+.002;
+  }
+  cx+=(tx-cx)*.14;cy+=(ty-cy)*.14;R+=(tR-R)*.12;burst*=.93;rot+=.006+(speaking?.01:0);
+  const rad=(R+burst)*(speaking?1+.05*Math.sin(t*.014):1)*(awake?1:.55), sc=rad/220, c=PAL[pal];
+
+  ctx.globalCompositeOperation='source-over';ctx.fillStyle='rgba(0,0,0,.26)';ctx.fillRect(0,0,W,H);
+  ctx.globalCompositeOperation='lighter';ctx.globalAlpha=awake?1:.45;
+  let g=ctx.createRadialGradient(cx,cy,0,cx,cy,rad*1.35);
+  g.addColorStop(0,'rgba(90,40,0,.0)');g.addColorStop(.8,'rgba(90,40,0,.10)');g.addColorStop(1,'rgba(0,0,0,0)');
+  ctx.fillStyle=g;ctx.beginPath();ctx.arc(cx,cy,rad*1.35,0,6.283);ctx.fill();
+
+  for(let b=0;b<4;b++){
+    ctx.strokeStyle=`rgba(${c[b]},${.5+b*.14})`;ctx.lineWidth=b>1?1.6:1;ctx.beginPath();
+    for(const p of PB[b]){
+      p.a+=p.sp*(speaking?3:1);
+      const r=p.rho*rad*(1+.025*Math.sin(t*.003+p.j)), x=cx+Math.cos(p.a)*r, y=cy+Math.sin(p.a)*r;
+      const an=p.rad?p.a:p.a+1.5708, l=p.len*Math.max(.5,sc)*(1+.4*Math.sin(t*.01+p.j));
+      ctx.moveTo(x,y);ctx.lineTo(x+Math.cos(an)*l,y+Math.sin(an)*l);
+    }
+    ctx.stroke();
+  }
+  ctx.lineWidth=2;ctx.strokeStyle=`rgba(${c[2]},.65)`;
+  ctx.beginPath();ctx.arc(cx,cy,rad*.58,2+rot*.6,3.9+rot*.6);ctx.stroke();
+  ctx.beginPath();ctx.arc(cx,cy,rad*.4,-rot*1.3,-rot*1.3+1.1);ctx.stroke();
+  g=ctx.createRadialGradient(cx,cy,0,cx,cy,rad*.3);
+  g.addColorStop(0,`rgba(${c[3]},${.55+.2*Math.sin(t*.004)})`);g.addColorStop(.5,`rgba(${c[1]},.3)`);g.addColorStop(1,'rgba(0,0,0,0)');
+  ctx.fillStyle=g;ctx.beginPath();ctx.arc(cx,cy,rad*.3,0,6.283);ctx.fill();
+
+  if(mode==='work')drawMods(t,c);
+  hud(t,c);ctx.globalAlpha=1;
+}
+
+function drawMods(t,c){
+  const n=MODS.length, rr=mn()*.36*ringScale, F=700, it=[];
+  MODS.forEach((m,i)=>{const a=ringRot+i*6.283/n;it.push({m,x:Math.sin(a)*rr*1.3,z:Math.cos(a)*rr,y:Math.sin(a*2+t*.001)*8});});
+  it.sort((a,b)=>a.z-b.z);front=it[n-1];
+  for(const o of it){
+    const s=F/(F-o.z), sx=cx+o.x*s, sy=cy+mn()*.04+o.y*s, size=mn()*.07*s, isF=o===front;
+    o.sx=sx;o.sy=sy;o.size=size;
+    const ry=t*.0012+o.x*.01, cr=Math.cos(ry), sr=Math.sin(ry), c2=Math.cos(.5), s2=Math.sin(.5);
+    const pts=V.map(v=>{const x=v[0]*size,y=v[1]*size,z=v[2]*size;const x1=x*cr+z*sr,z1=-x*sr+z*cr;return[sx+x1,sy+y*c2-z1*s2];});
+    const al=isF?1:.3+.4*(o.z+rr)/(2*rr);
+    ctx.strokeStyle=`rgba(${c[isF?3:1]},${al})`;ctx.lineWidth=isF?2:1.2;ctx.beginPath();
+    for(const[i,j]of E){ctx.moveTo(pts[i][0],pts[i][1]);ctx.lineTo(pts[j][0],pts[j][1]);}ctx.stroke();
+    ctx.fillStyle=`rgba(${c[2]},${al})`;ctx.font=`${Math.max(9,12*s)}px sans-serif`;ctx.textAlign='center';
+    ctx.fillText(o.m.n,sx,sy+size*2);
+  }
+  hits=it.slice().reverse();
+}
+
+function hud(t,c){
+  ctx.fillStyle=`rgba(${c[1]},.28)`;ctx.strokeStyle=`rgba(${c[1]},.3)`;ctx.lineWidth=1;
+  ctx.fillRect(W*.05,14+(0),W*.55,5);ctx.fillRect(W*.05,23,W*.14,2);ctx.fillRect(W-14,H*.12,3,H*.32);
+  const k=22;[[8,8,1,1],[W-8,8,-1,1],[8,H-8,1,-1],[W-8,H-8,-1,-1]].forEach(([x,y,a,b])=>{ctx.beginPath();ctx.moveTo(x,y+k*b);ctx.lineTo(x,y);ctx.lineTo(x+k*a,y);ctx.stroke();});
+  const rx=W-48,ry=H-110;ctx.beginPath();ctx.arc(rx,ry,16,0,6.283);ctx.stroke();
+  for(let i=0;i<6;i++){const a=rot*2+i*1.047;ctx.beginPath();ctx.moveTo(rx+Math.cos(a)*16,ry+Math.sin(a)*16);ctx.lineTo(rx+Math.cos(a)*22,ry+Math.sin(a)*22);ctx.stroke();}
+}
+
+/* clap */
+let analyser,abuf,prevPeak=0,lastClap=0;
+function detectClap(){
+  if(!analyser)return;analyser.getByteTimeDomainData(abuf);let pk=0;
+  for(let i=0;i<abuf.length;i++){const v=Math.abs(abuf[i]-128)/128;if(v>pk)pk=v;}
+  const now=performance.now();
+  if(!awake&&pk>.5&&prevPeak<.2&&now-lastClap>700){lastClap=now;wake();}
+  prevPeak=pk;
+}
+
+/* hands */
+const d=(a,b)=>Math.hypot(a.x-b.x,a.y-b.y);
+function openness(l){const palm=d(l[0],l[9]);const t=[8,12,16,20].reduce((s,i)=>s+d(l[i],l[0]),0)/4;return Math.max(0,Math.min(1,(t/palm-1)/.8));}
+function onHands(r){
+  const L=r.multiHandLandmarks||[];if(!L.length){hand=null;return;}
+  lastHand=performance.now();const l=L[0],palm=d(l[0],l[9]);
+  const two=L.length>1, X=i=>(1-L[i][9].x)*W, Y=i=>L[i][9].y*H;
+  hand={x:two?(X(0)+X(1))/2:X(0),y:two?(Y(0)+Y(1))/2:Y(0),o:openness(l),pinch:d(l[4],l[8])/palm<.38,n:L.length,d2:two?Math.hypot(X(0)-X(1),Y(0)-Y(1)):0};
+}
+
+/* voice out (Hindi) */
+let voice=null;
+function pickVoice(){voice=speechSynthesis.getVoices().find(v=>/^hi/i.test(v.lang))||null;}
+if('speechSynthesis' in window){pickVoice();speechSynthesis.onvoiceschanged=pickVoice;}
+function say(en,hi){
+  $('reply').textContent=en;if(!('speechSynthesis' in window))return;
+  speechSynthesis.cancel();const u=new SpeechSynthesisUtterance(hi||en);u.lang='hi-IN';u.rate=.95;u.pitch=.8;if(voice)u.voice=voice;
+  u.onstart=()=>speaking=true;u.onend=u.onerror=()=>setTimeout(()=>speaking=false,500);speechSynthesis.speak(u);
+}
+
+/* voice in (Hindi) */
+const SR=window.SpeechRecognition||window.webkitSpeechRecognition;let rec=null;
+function listen(){
+  if(!SR){say('Please open this in Chrome.','कृपया Chrome में खोलें।');return;}
+  rec=new SR();rec.continuous=true;rec.interimResults=true;rec.lang='hi-IN';
+  rec.onresult=e=>{for(let i=e.resultIndex;i<e.results.length;i++){if(speaking)continue;const r=e.results[i],t=r[0].transcript.trim();$('heard').textContent=t;if(r.isFinal)handle(t.toLowerCase());}};
+  rec.onend=()=>{if(awake)try{rec.start();}catch(_){}};
+  try{rec.start();}catch(_){}
+}
+
+/* commands: Hindi + Hinglish, else ask Claude */
+const hist=[];
+function handle(t){
+  let m;
+  if(/सो जा|बंद|अलविदा|so ja|\bband\b|\bbye\b|\bsleep\b/.test(t)){say('Okay. Clap when you need me.','ठीक है। ज़रूरत हो तो ताली बजाइए।');setTimeout(sleep,3000);}
+  else if(/वर्कस्पेस|वर्क स्पेस|workspace|work space|मॉड्यूल|module/.test(t)){setMode('work');say('Workspace open. Move your hand to spin, pinch to select.','वर्कस्पेस खुल गया। हाथ घुमाइए, चुटकी से चुनिए।');}
+  else if(/चेहरा|वापस|होम|\bface\b|\bback\b|\bhome\b/.test(t)){setMode('face');say("I'm here.",'मैं यहीं हूँ।');}
+  else if(/नारंगी|ऑरेंज|orange|फायर|fire|नॉर्मल|normal/.test(t)){setColor('fire');say('Okay.','ठीक है।');}
+  else if(/लाल|laal|\bred\b/.test(t)){setColor('red');say('Red.','लाल कर दिया।');}
+  else if(/नीला|नीले|\bblue\b/.test(t)){setColor('blue');say('Blue.','नीला कर दिया।');}
+  else if(/हरा|हरे|\bgreen\b/.test(t)){setColor('green');say('Green.','हरा कर दिया।');}
+  else if(/सफेद|सफ़ेद|\bwhite\b/.test(t)){setColor('white');say('White.','सफ़ेद कर दिया।');}
+  else if(/बैंगनी|purple/.test(t)){setColor('purple');say('Purple.','बैंगनी कर दिया।');}
+  else if(/यूट्यूब|youtube/.test(t))openU('https://www.youtube.com','YouTube');
+  else if(/मैप|नक्शा|\bmaps?\b/.test(t))openU('https://maps.google.com','Maps');
+  else if(/व्हाट्सएप|व्हाट्सऐप|whatsapp/.test(t))openU('https://web.whatsapp.com','WhatsApp');
+  else if(/इंस्टाग्राम|instagram/.test(t))openU('https://www.instagram.com','Instagram');
+  else if(/कितने बजे|समय|टाइम|\btime\b/.test(t))say('It is '+tmEn()+'.','अभी '+tm()+' हुआ है।');
+  else if(/तारीख|तारिख|आज कौन सा दिन|\bdate\b/.test(t))say('Today is '+new Date().toLocaleDateString('en-US',{weekday:'long',month:'long',day:'numeric'})+'.','आज '+new Date().toLocaleDateString('hi-IN',{weekday:'long',day:'numeric',month:'long'})+' है।');
+  else if(/तुम कौन|आपका नाम|तुम्हारा नाम|who are you/.test(t))say('I am Vision. I follow your voice and your hand gestures.','मैं विज़न हूँ। आपकी आवाज़ और हाथों के इशारे सुनता हूँ।');
+  else ask(t);
+}
+async function ask(q){
+  let key=localStorage.getItem('vkey');
+  if(!key){key=prompt('Paste your API key (gsk_... Groq or sk-ant-... Claude). It stays only on this phone.');
+    if(!key){say('Without an API key I only understand basic commands.','बिना API key के मैं सिर्फ़ बुनियादी कमांड समझता हूँ।');return;}key=key.trim();localStorage.setItem('vkey',key);}
+  const SYS='You are Vision, a Jarvis-like voice assistant. The user speaks Hindi. Reply in exactly two parts separated by the three characters ||| : first the answer in English, then the same answer in Hindi (Devanagari script). Each part at most 2 short spoken sentences, no markdown, no lists.';
+  $('reply').textContent='…';hist.push({role:'user',content:q});
+  try{
+    const groq=key.startsWith('gsk_');
+    const r=groq
+      ?await fetch('https://api.groq.com/openai/v1/chat/completions',{method:'POST',
+          headers:{'content-type':'application/json','authorization':'Bearer '+key},
+          body:JSON.stringify({model:'llama-3.3-70b-versatile',max_tokens:300,messages:[{role:'system',content:SYS},...hist.slice(-10)]})})
+      :await fetch('https://api.anthropic.com/v1/messages',{method:'POST',
+          headers:{'content-type':'application/json','x-api-key':key,'anthropic-version':'2023-06-01','anthropic-dangerous-direct-browser-access':'true'},
+          body:JSON.stringify({model:'claude-sonnet-5-5',max_tokens:300,system:SYS,messages:hist.slice(-10)})});
+    const j=await r.json();
+    if(!r.ok){if(r.status===401)localStorage.removeItem('vkey');throw new Error(j.error&&j.error.message||r.status);}
+    const a=groq?j.choices[0].message.content:j.content.map(c=>c.text||'').join('');
+    hist.push({role:'assistant',content:a});const pr=a.split('|||').map(x=>x.trim());say(pr[0],pr[1]||pr[0]);
+  }catch(e){hist.pop();say("Sorry, I couldn't get an answer.",'माफ़ कीजिए, जवाब नहीं मिल पाया।');console.error(e);}
+}
+
+/* wake / sleep / mode */
+function setMode(m){mode=m;$('mode').textContent=m==='face'?'WORKSPACE':'FACE';}
+function wake(){awake=true;burst=R*1.2;$('title').classList.add('on');$('hint').style.display='none';$('mode').style.display='block';say('Vision online. How can I help you?','विज़न ऑनलाइन। बताइए, मैं क्या कर सकता हूँ?');listen();}
+function sleep(){awake=false;if(rec){rec.onend=null;rec.stop();}setMode('face');$('title').classList.remove('on');$('hint').style.display='';$('mode').style.display='none';$('heard').textContent='';$('reply').textContent='';}
+$('mode').onclick=()=>setMode(mode==='face'?'work':'face');
+
+/* touch: drag to spin the workspace, tap a cube to use it */
+let pd=null;
+cv.addEventListener('pointerdown',e=>{if(!awake){wake();return;}pd={x:e.clientX,r:ringRot,mv:false};});
+cv.addEventListener('pointermove',e=>{if(!pd||mode!=='work')return;const dx=e.clientX-pd.x;if(Math.abs(dx)>8)pd.mv=true;ringRot=pd.r+dx/W*4;});
+cv.addEventListener('pointerup',e=>{if(pd&&mode==='work'&&!pd.mv){const h=hits.find(o=>Math.hypot(e.clientX-o.sx,e.clientY-o.sy)<o.size*1.8);if(h)h.m.f();}pd=null;});
+
+/* boot */
+$('go').onclick=async()=>{
+  let stream;
+  try{stream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false},video:{facingMode:'user',width:480,height:640}});}
+  catch(e){$('start').querySelector('p').innerHTML='Permission blocked.<br>Tap the icon left of the address bar → Permissions → allow Camera and Microphone, reload the page, then tap START.';return;}
+  $('start').style.display='none';
+  const ac=new(window.AudioContext||window.webkitAudioContext)();analyser=ac.createAnalyser();analyser.fftSize=1024;abuf=new Uint8Array(1024);
+  ac.createMediaStreamSource(stream).connect(analyser);
+  const vid=$('cam');vid.srcObject=stream;vid.style.display='block';await vid.play();
+  $('status').textContent='loading hand tracking…';
+  const hands=new Hands({locateFile:f=>'https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/'+f});
+  hands.setOptions({maxNumHands:2,modelComplexity:mob?0:1,minDetectionConfidence:.6,minTrackingConfidence:.5});
+  hands.onResults(onHands);await hands.initialize();$('status').textContent='ready';
+  let busy=false;(async function loop(){if(!busy&&vid.readyState>=2){busy=true;try{await hands.send({image:vid});}catch(_){}busy=false;}requestAnimationFrame(loop);})();
+};
+if('serviceWorker' in navigator)navigator.serviceWorker.register('sw.js').catch(()=>{});
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
